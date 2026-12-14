@@ -1,0 +1,109 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+app=/opt/zhartunnel
+data=/var/lib/zhartunnel
+etc=/etc/zhartunnel
+service=zhartunnel
+[[ $EUID = 0 ]] || { echo 'Use sudo zhartunnel';exit 1; }
+role=$(cat "$etc/role")
+case "$role" in panel|agent) ;; *) echo "Not a panel or agent host"; exit 2;; esac
+case $(uname -m) in x86_64) arch=amd64;; aarch64|arm64) arch=arm64;; *) exit 1;;esac
+localop(){
+ runuser -u zhartunnel -- env ZT_DATA="$data" "$app/current" "$@"
+}
+stop_for_change(){
+ systemctl stop "$service"
+ trap 'systemctl start zhartunnel' EXIT
+}
+install_engines()(
+ command -v unzip >/dev/null || { echo 'Install unzip first';exit 2; }
+ local tmp bh rt rtarch cache=
+ if [[ -n ${1:-} ]]; then cache=$(realpath "$1"); test -d "$cache"; fi
+ tmp=$(mktemp -d)
+ trap 'rm -rf -- "$tmp"' EXIT
+ if [[ $arch = amd64 ]];then
+ bh=57bf95c2eabeddb1152d2e94ac42f4310883ce0fb909ee2a57bd53503b2dabbc
+ rt=3e7d0d0f365120cd3cd351d147d1a12ee960c8068b464d4dd533a3821873b80e
+ rtarch=x86_64-unknown-linux-gnu
+ else
+ bh=9a424c97ff16fc3f682e8314c418790d2b5bf3136e008edbb6cd402ea00999f6
+ rt=fa4a6fc63d86f8f1faa7c103a845e4715ce79a048455c0eec897b27237576564
+ rtarch=aarch64-unknown-linux-musl
+ fi
+ (
+ cd "$tmp"
+ if [[ -n $cache ]]; then
+  cp -- "$cache/backhaul_linux_$arch.tar.gz" backhaul.tgz
+  cp -- "$cache/rathole-$rtarch.zip" rathole.zip
+ else
+ curl --proto '=https' --proto-redir '=https' -fSL --retry 2 "https://github.com/Musixal/Backhaul/releases/download/v0.7.2/backhaul_linux_$arch.tar.gz" -o backhaul.tgz
+ curl --proto '=https' --proto-redir '=https' -fSL --retry 2 "https://github.com/rathole-org/rathole/releases/download/v0.5.0/rathole-$rtarch.zip" -o rathole.zip
+ fi
+ echo "$bh  backhaul.tgz" | sha256sum -c -
+ echo "$rt  rathole.zip" | sha256sum -c -
+ tar -xOzf backhaul.tgz backhaul >backhaul
+ unzip -p rathole.zip rathole >rathole
+ install -m755 backhaul rathole "$app/engines/"
+ )
+ systemctl restart "$service"
+)
+if [[ $# = 0 ]];then
+ echo "ZharTunnel · $role · AmirJrh"
+ echo '1) Status     2) Start      3) Stop      4) Restart'
+ echo '5) Logs       6) Info       7) Password  8) Backup'
+ echo '9) TLS       10) Engines   11) Version  12) Help   0) Exit'
+ read -rp 'Select: ' n
+ options=(exit status start stop restart logs info reset-password backup ssl engines version help)
+ [[ $n =~ ^([0-9]|1[0-2])$ ]] || exit 2
+ set -- "${options[n]}"
+fi
+case "$1" in
+ exit) exit;;
+ start|stop|restart|status) systemctl "$1" "$service";;
+ logs) journalctl -u "$service" -n 100 --no-pager;;
+ info|version|ssl)
+ echo "Role $role";grep -E '^ZT_(URL|PANEL|HUB|LISTEN|CERT)=' "$etc/service.env" || true
+ if [[ $role != agent ]];then localop version;fi
+ echo 'ZharTunnel · Configure HTTPS at the reverse proxy.';;
+ engines) install_engines "${2:-}";;
+ enroll) [[ $role = agent ]] || { echo 'For a new agent run bash install.sh agent';exit 2; }
+ read -rsp 'New enrollment token: ' token;echo;[[ $token =~ ^[a-zA-Z0-9_-]{43}$ ]] || exit 2
+ stop_for_change
+ if [[ -e $data/agent.json ]];then mv "$data/agent.json" "$data/agent.previous";fi
+ printf '%s' "$token" | runuser -u zhartunnel -- tee "$data/join" >/dev/null;;
+ reset-password|viewer|reset-otp)
+ [[ $role != agent ]] || exit 2
+ if [[ $1 = reset-otp ]];then stop_for_change;localop reset-otp
+ else read -rsp 'New password (14–256 bytes): ' pass;echo
+ bytes=$(printf %s "$pass" | wc -c)
+ [[ $bytes -ge 14 && $bytes -le 256 && ! $pass =~ ^[[:space:]] && ! $pass =~ [[:space:]]$ ]] || exit 2
+ stop_for_change;printf '%s' "$pass" | localop "$1";fi;;
+ change-port)
+ [[ $role != agent && ${2:-} =~ ^[0-9]{4,5}$ ]] && (( 10#$2 >= 1024 && 10#$2 <= 65535 )) || exit 2
+ sed -i -E "s/^ZT_LISTEN=.*/ZT_LISTEN=127.0.0.1:$2/;s|^ZT_URL=http://127.0.0.1:.*|ZT_URL=http://127.0.0.1:$2|" "$etc/service.env"
+ systemctl restart "$service";echo 'Update your reverse proxy upstream if used.';;
+ backup) [[ $role != agent ]] && localop backup;;
+ restore) [[ $role != agent && -f ${2:-} ]] || exit 2
+ read -rp 'Type RESTORE to replace the saved configuration: ' c;[[ $c = RESTORE ]] || exit 1
+ stop_for_change
+ cat "$2" | runuser -u zhartunnel -- tee "$data/incoming.zht" >/dev/null
+ localop backup;localop restore "$data/incoming.zht";;
+ update)
+ cd "${2:?Provide a trusted release directory}"
+ openssl dgst -sha256 -verify "$etc/release.pub" -signature SHA256SUMS.sig SHA256SUMS
+ sha256sum --quiet -c SHA256SUMS
+ grep -Eq "^[a-f0-9]{64}  (\./)?dist/$arch/zt-$role$" SHA256SUMS || exit 2
+ [[ $role = agent ]] || localop backup
+ install -m755 "dist/$arch/zt-$role" "$app/next"
+ cp -p "$app/current" "$app/previous"
+ mv "$app/next" "$app/current";systemctl restart "$service";sleep 2
+ if ! systemctl is-active --quiet "$service";then mv "$app/previous" "$app/current";systemctl restart "$service";exit 1;fi;;
+ rollback) test -f "$app/previous";mv "$app/previous" "$app/current";systemctl restart "$service";;
+ uninstall)
+ read -rp 'Type REMOVE to uninstall binaries and preserve data: ' c;[[ $c = REMOVE ]] || exit 1
+ systemctl disable --now "$service";rm -f /etc/systemd/system/zhartunnel.service
+ systemctl daemon-reload;rm -f "$app/current" "$app/previous" "$app/engines/backhaul" "$app/engines/rathole" /usr/local/sbin/zhartunnel
+ echo "Preserved $data and $etc";;
+ *) echo 'start | stop | restart | status | logs | info | version | engines [DIR] | enroll | reset-password | viewer | reset-otp | change-port PORT | backup | restore FILE | update DIR | rollback | uninstall';;
+esac

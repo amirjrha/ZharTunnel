@@ -1,0 +1,34 @@
+[Unit]
+Description=ZharTunnel service
+Wants=network-online.target
+After=network-online.target
+StartLimitIntervalSec=120
+StartLimitBurst=8
+
+[Service]
+User=zhartunnel
+Group=zhartunnel
+WorkingDirectory=/var/lib/zhartunnel
+EnvironmentFile=/etc/zhartunnel/service.env
+ExecStart=/opt/zhartunnel/current
+Restart=on-failure
+RestartSec=5
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+ReadWritePaths=/var/lib/zhartunnel
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+CapabilityBoundingSet=
+RestrictSUIDSGID=yes
+LockPersonality=yes
+LimitNOFILE=65536
+TimeoutStopSec=25s
+
+[Install]
+WantedBy=multi-user.target

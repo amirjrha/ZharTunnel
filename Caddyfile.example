@@ -1,0 +1,9 @@
+# Replace these host names. Use one site per host. Point DNS at the correct server.
+# Bind the Go services only to loopback. Set ZT_URL to the matching HTTPS origin.
+# Protect management routes with ZT_ALLOW and a firewall. Proxy only the required site.
+panel.example.org {
+    reverse_proxy 127.0.0.1:8844 {
+        header_up X-Real-IP {remote_host}
+        flush_interval -1
+    }
+}
